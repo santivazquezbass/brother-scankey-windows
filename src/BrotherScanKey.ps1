@@ -5,7 +5,8 @@
 
   - Registers this PC on the printer(s) via SNMP, like Brother's BrNetSti.dll does.
   - Listens on UDP 54925 for the button event and acknowledges it.
-  - Scans through WIA using Windows' in-box WSD/eSCL scan driver, saves JPEG or PDF.
+  - Scans via Brother's native TCP 54921 protocol (supporting the printer's "Next Page? Yes/No"
+    multi-page flatbed prompt), falling back to WIA (in-box WSD/eSCL driver), and saves JPEG or PDF.
 
   Usage:
     BrotherScanKey.ps1               tray app (normal mode, started at logon)
@@ -27,12 +28,14 @@ param(
   [int]$Dpi = 300,
   [int]$Color = 1,
   [string]$Format = 'pdf',
-  [string]$Source = 'auto'
+  [string]$Source = 'auto',
+  [string]$Protocol = 'auto'
 )
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
 
 $script:SKeyPort = 54925
+$script:ScanTcpPort = 54921
 $script:SKeyOid = '1.3.6.1.4.1.2435.2.3.9.2.11.1.1.0'
 $script:ModelOid = '1.3.6.1.2.1.25.3.2.1.3.1'   # hrDeviceDescr, e.g. "Brother DCP-J132W"
 $script:MacOid = '1.3.6.1.2.1.2.2.1.6.1'        # ifPhysAddress.1
@@ -75,6 +78,7 @@ function Get-DefaultConfig {
     pcName           = $env:COMPUTERNAME.Substring(0, [Math]::Min(15, $env:COMPUTERNAME.Length))
     outDir           = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'Scans'
     registerEverySec = 300
+    protocol         = 'auto'
     printers         = @()
     # APPNUM sent by the printer -> what to do. open: file | folder | none
     functions        = [pscustomobject]@{
@@ -479,59 +483,253 @@ function Invoke-WiaScan([string]$Ip, [string]$Model, [string]$BasePath, [int]$Dp
   return , $pages
 }
 
-# Minimal PDF writer: one JPEG per page, page size from pixels and DPI.
+# ---------------------------------------------------------------- Brother TCP 54921 scanning
+function Read-TcpExact($Stream, [int]$Count) {
+  $b = New-Object byte[] $Count
+  $off = 0
+  while ($off -lt $Count) {
+    $n = $Stream.Read($b, $off, $Count - $off)
+    if ($n -le 0) { throw "TCP 54921 unexpected EOF at $off/$Count" }
+    $off += $n
+  }
+  return , $b
+}
+
+function Read-TcpLine($Stream, [int]$MaxLen = 256) {
+  $ms = New-Object IO.MemoryStream
+  while ($ms.Length -lt $MaxLen) {
+    $b = $Stream.ReadByte()
+    if ($b -lt 0) { break }
+    $ms.WriteByte([byte]$b)
+    if ($b -eq 0x0A) { break }
+  }
+  return [Text.Encoding]::ASCII.GetString($ms.ToArray()).Trim()
+}
+
+# Scans one or more pages over Brother's native TCP 54921 protocol.
+# Keeps the TCP session open after each 0x82 (Page End) so the printer displays its
+# native "Next Page? Yes / No" prompt on the LCD and finishes cleanly when 0x80 arrives.
+function Invoke-BrotherTcpScan([string]$Ip, [string]$BasePath, [int]$Dpi, [bool]$Color) {
+  $mode = if ($Color) { 'CGRAY' } else { 'GRAY64' }
+  $client = $null
+  for ($attempt = 1; $attempt -le 3 -and -not $client; $attempt++) {
+    $c = New-Object Net.Sockets.TcpClient
+    try {
+      $ar = $c.BeginConnect($Ip, $script:ScanTcpPort, $null, $null)
+      if (-not $ar.AsyncWaitHandle.WaitOne(5000)) { throw "TCP 54921 connect timeout ($Ip)" }
+      $c.EndConnect($ar)
+      $s = $c.GetStream()
+      $s.ReadTimeout = 10000
+      $banner = Read-TcpLine $s
+      if ($banner -like '+OK*') {
+        $client = $c
+      } else {
+        $c.Close()
+        if ($attempt -lt 3) { Start-Sleep -Milliseconds 1500 } else { throw "TCP 54921 rejected: $banner" }
+      }
+    } catch {
+      try { $c.Close() } catch { }
+      if ($attempt -ge 3) { throw }
+      Start-Sleep -Milliseconds 1500
+    }
+  }
+
+  $pages = New-Object System.Collections.Generic.List[string]
+  $jpgMs = New-Object IO.MemoryStream
+  try {
+    $s = $client.GetStream()
+    $s.ReadTimeout = 15000
+
+    # Inquiry: ESC I -> returns 0x00, uint16 LE len, "dpiX,dpiY,src,wMm,wPx,hMm,hPx,\0"
+    $inq = [byte[]](0x1b, 0x49, 0x0a) + [Text.Encoding]::ASCII.GetBytes("R=$Dpi,$Dpi`nM=$mode`n") + [byte[]](0x80)
+    $s.Write($inq, 0, $inq.Length); $s.Flush()
+    $inqHdr = Read-TcpExact $s 3
+    if ($inqHdr[0] -ne 0) { throw ("TCP 54921 inquiry error: 0x{0:X2}" -f $inqHdr[0]) }
+    $inqLen = [BitConverter]::ToUInt16($inqHdr, 1)
+    $inqBody = Read-TcpExact $s $inqLen
+    $inqTxt = [Text.Encoding]::ASCII.GetString($inqBody).TrimEnd([char]0)
+    $parts = $inqTxt.Split(',')
+    if ($parts.Count -lt 7) { throw "TCP 54921 unexpected inquiry response: $inqTxt" }
+    $dpiX = [int]$parts[0]; $dpiY = [int]$parts[1]
+    $w = [int]$parts[4]; $h = [int]$parts[6]
+    Write-Log "tcp54921 inquiry: ${dpiX}x${dpiY}dpi ${w}x${h}px mode=$mode"
+
+    # Execute scan: ESC X
+    $scanCmd = [byte[]](0x1b, 0x58, 0x0a) +
+      [Text.Encoding]::ASCII.GetBytes("R=$dpiX,$dpiY`nM=$mode`nC=JPEG`nJ=MID`nB=50`nN=50`nA=0,0,$w,$h`nD=SIN`nL=128`n") +
+      [byte[]](0x80)
+    $s.Write($scanCmd, 0, $scanCmd.Length); $s.Flush()
+
+    while ($pages.Count -lt 200) {
+      # 60s while actively receiving a page; 5 min while waiting at printer's "Next Page? Yes/No" prompt
+      $s.ReadTimeout = if ($jpgMs.Length -gt 0 -or $pages.Count -eq 0) { 60000 } else { 300000 }
+      try {
+        $b0 = $s.ReadByte()
+      } catch [IO.IOException] {
+        if ($pages.Count -gt 0 -and $jpgMs.Length -eq 0) {
+          Write-Log "tcp54921 wait timed out after $($pages.Count) page(s), finalizing"
+          break
+        }
+        throw
+      }
+
+      if ($b0 -lt 0) {
+        if ($pages.Count -gt 0) { Write-Log "tcp54921 EOF after $($pages.Count) page(s)"; break }
+        throw 'TCP 54921 closed before any page was received'
+      }
+
+      if ($b0 -eq 0x64) {
+        # JPEG chunk: uint16 LE subLen, subLen bytes, uint16 LE payloadLen, payload bytes
+        $subLenBytes = Read-TcpExact $s 2
+        $subLen = [BitConverter]::ToUInt16($subLenBytes, 0)
+        if ($subLen -gt 0) { [void](Read-TcpExact $s $subLen) }
+        $payLenBytes = Read-TcpExact $s 2
+        $payLen = [BitConverter]::ToUInt16($payLenBytes, 0)
+        if ($payLen -gt 0) {
+          $payload = Read-TcpExact $s $payLen
+          $jpgMs.Write($payload, 0, $payLen)
+        }
+      } elseif ($b0 -eq 0x82) {
+        # Page End (printer now prompts "Next Page? Yes / No" while TCP remains open)
+        $subLenBytes = Read-TcpExact $s 2
+        $subLen = [BitConverter]::ToUInt16($subLenBytes, 0)
+        if ($subLen -gt 0) { [void](Read-TcpExact $s $subLen) }
+        if ($jpgMs.Length -gt 0) {
+          $p = '{0}_p{1}.jpg' -f $BasePath, ($pages.Count + 1)
+          [IO.File]::WriteAllBytes($p, $jpgMs.ToArray())
+          $pages.Add($p)
+          Write-Log "tcp54921 page $($pages.Count) saved ($($jpgMs.Length) bytes), waiting for Next Page..."
+          $jpgMs.Dispose()
+          $jpgMs = New-Object IO.MemoryStream
+        }
+      } elseif ($b0 -eq 0x80) {
+        # Job End (user pressed "No" on printer LCD, or single-page / ADF finished)
+        if ($jpgMs.Length -gt 0) {
+          $p = '{0}_p{1}.jpg' -f $BasePath, ($pages.Count + 1)
+          [IO.File]::WriteAllBytes($p, $jpgMs.ToArray())
+          $pages.Add($p)
+        }
+        Write-Log "tcp54921 job complete (0x80), $($pages.Count) page(s)"
+        break
+      } elseif ($b0 -eq 0x81) {
+        # Alternate page boundary marker on some Brother models
+        if ($jpgMs.Length -gt 0) {
+          $p = '{0}_p{1}.jpg' -f $BasePath, ($pages.Count + 1)
+          [IO.File]::WriteAllBytes($p, $jpgMs.ToArray())
+          $pages.Add($p)
+          $jpgMs.Dispose()
+          $jpgMs = New-Object IO.MemoryStream
+        }
+      } elseif ($b0 -in @(0x83, 0x84, 0xC2, 0xC3, 0xC4)) {
+        Write-Log ("tcp54921 stop/cancel marker 0x{0:X2} after {1} page(s)" -f $b0, $pages.Count)
+        if ($pages.Count -gt 0) { break }
+        throw ("TCP 54921 scanner stopped (0x{0:X2})" -f $b0)
+      } else {
+        throw ("TCP 54921 unexpected marker 0x{0:X2}" -f $b0)
+      }
+    }
+  } catch {
+    foreach ($f in $pages) { Remove-Item -Force -ErrorAction SilentlyContinue $f }
+    throw
+  } finally {
+    if ($jpgMs) { $jpgMs.Dispose() }
+    if ($client) { try { $client.Close() } catch { } }
+  }
+
+  if ($pages.Count -eq 0) { throw 'TCP 54921 completed with 0 pages' }
+  return , $pages
+}
+
+# Minimal streaming PDF writer: one JPEG per page, page size from pixels and DPI.
+# Writes to a temporary file first and renames atomically (OneDrive-safe).
 function ConvertTo-Pdf([string[]]$Jpegs, [string]$PdfPath, [int]$Dpi) {
   $enc = [Text.Encoding]::GetEncoding('iso-8859-1')
-  $objs = New-Object System.Collections.Generic.List[byte[]]
-  $objs.Add($null)   # 1-based
-  $kids = (0..($Jpegs.Count - 1) | ForEach-Object { '{0} 0 R' -f (3 + $_ * 3) }) -join ' '
-  $objs.Add($enc.GetBytes('<< /Type /Catalog /Pages 2 0 R >>'))
-  $objs.Add($enc.GetBytes("<< /Type /Pages /Kids [$kids] /Count $($Jpegs.Count) >>"))
   $inv = [Globalization.CultureInfo]::InvariantCulture
-  for ($i = 0; $i -lt $Jpegs.Count; $i++) {
-    $d = [IO.File]::ReadAllBytes($Jpegs[$i])
-    $p = 2; $w = 0; $h = 0; $comps = 3
-    while ($p + 9 -lt $d.Length) {
-      $mk = $d[$p + 1]; $len = $d[$p + 2] * 256 + $d[$p + 3]
-      if ($mk -ge 0xC0 -and $mk -le 0xCF -and $mk -ne 0xC4 -and $mk -ne 0xC8 -and $mk -ne 0xCC) {
-        $h = $d[$p + 5] * 256 + $d[$p + 6]; $w = $d[$p + 7] * 256 + $d[$p + 8]; $comps = $d[$p + 9]; break
-      }
-      $p += 2 + $len
+  $tmpPath = "$PdfPath.tmp"
+  $fs = New-Object IO.FileStream($tmpPath, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
+  try {
+    $hdr = $enc.GetBytes("%PDF-1.4`n%" + [char]0xE2 + [char]0xE3 + [char]0xCF + [char]0xD3 + "`n")
+    $fs.Write($hdr, 0, $hdr.Length)
+    $offs = New-Object System.Collections.Generic.List[long]
+    $offs.Add(0L)
+
+    $writeObj = {
+      param([int]$id, [byte[]]$prefix, [byte[]]$rawStream, [byte[]]$suffix)
+      $offs.Add($fs.Position)
+      $h = $enc.GetBytes("$id 0 obj`n")
+      $fs.Write($h, 0, $h.Length)
+      if ($prefix) { $fs.Write($prefix, 0, $prefix.Length) }
+      if ($rawStream) { $fs.Write($rawStream, 0, $rawStream.Length) }
+      if ($suffix) { $fs.Write($suffix, 0, $suffix.Length) }
+      $e = $enc.GetBytes("`nendobj`n")
+      $fs.Write($e, 0, $e.Length)
     }
-    $n = 3 + $i * 3
-    $W = ($w * 72.0 / $Dpi).ToString('0.##', $inv); $H = ($h * 72.0 / $Dpi).ToString('0.##', $inv)
-    $cs = if ($comps -eq 1) { '/DeviceGray' } else { '/DeviceRGB' }
-    $objs.Add($enc.GetBytes("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 $W $H] /Resources << /XObject << /Im0 $($n + 1) 0 R >> >> /Contents $($n + 2) 0 R >>"))
-    $objs.Add((Join-Bytes $enc.GetBytes("<< /Type /XObject /Subtype /Image /Width $w /Height $h /ColorSpace $cs /BitsPerComponent 8 /Filter /DCTDecode /Length $($d.Length) >>`nstream`n") $d $enc.GetBytes("`nendstream")))
-    $c = "q $W 0 0 $H 0 0 cm /Im0 Do Q"
-    $objs.Add($enc.GetBytes("<< /Length $($c.Length) >>`nstream`n$c`nendstream"))
+
+    $kids = (0..($Jpegs.Count - 1) | ForEach-Object { '{0} 0 R' -f (3 + $_ * 3) }) -join ' '
+    & $writeObj 1 ($enc.GetBytes('<< /Type /Catalog /Pages 2 0 R >>')) $null $null
+    & $writeObj 2 ($enc.GetBytes("<< /Type /Pages /Kids [$kids] /Count $($Jpegs.Count) >>")) $null $null
+
+    for ($i = 0; $i -lt $Jpegs.Count; $i++) {
+      $d = [IO.File]::ReadAllBytes($Jpegs[$i])
+      $p = 2; $pxW = 0; $pxH = 0; $comps = 3
+      while ($p + 9 -lt $d.Length) {
+        while ($p -lt $d.Length -and $d[$p] -ne 0xFF) { $p++ }
+        while ($p -lt $d.Length -and $d[$p] -eq 0xFF) { $p++ }
+        if ($p + 7 -ge $d.Length) { break }
+        $mk = $d[$p]
+        if ($mk -eq 0xD8 -or $mk -eq 0xD9 -or ($mk -ge 0xD0 -and $mk -le 0xD7) -or $mk -eq 0x01) { $p++; continue }
+        $len = $d[$p + 1] * 256 + $d[$p + 2]
+        if ($mk -ge 0xC0 -and $mk -le 0xCF -and $mk -ne 0xC4 -and $mk -ne 0xC8 -and $mk -ne 0xCC) {
+          $pxH = $d[$p + 4] * 256 + $d[$p + 5]; $pxW = $d[$p + 6] * 256 + $d[$p + 7]; $comps = $d[$p + 8]; break
+        }
+        $p += 1 + $len
+      }
+      $n = 3 + $i * 3
+      $ptW = ($pxW * 72.0 / $Dpi).ToString('0.##', $inv); $ptH = ($pxH * 72.0 / $Dpi).ToString('0.##', $inv)
+      $cs = if ($comps -eq 1) { '/DeviceGray' } else { '/DeviceRGB' }
+      & $writeObj $n ($enc.GetBytes("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 $ptW $ptH] /Resources << /XObject << /Im0 $($n + 1) 0 R >> >> /Contents $($n + 2) 0 R >>")) $null $null
+      & $writeObj ($n + 1) ($enc.GetBytes("<< /Type /XObject /Subtype /Image /Width $pxW /Height $pxH /ColorSpace $cs /BitsPerComponent 8 /Filter /DCTDecode /Length $($d.Length) >>`nstream`n")) $d ($enc.GetBytes("`nendstream"))
+      $c = "q $ptW 0 0 $ptH 0 0 cm /Im0 Do Q"
+      & $writeObj ($n + 2) ($enc.GetBytes("<< /Length $($c.Length) >>`nstream`n$c`nendstream")) $null $null
+    }
+
+    $xref = $fs.Position
+    $objCount = $offs.Count
+    $sb = New-Object Text.StringBuilder
+    [void]$sb.Append("xref`n0 $objCount`n0000000000 65535 f `n")
+    for ($i = 1; $i -lt $objCount; $i++) { [void]$sb.Append(("{0:D10} 00000 n `n" -f $offs[$i])) }
+    [void]$sb.Append("trailer`n<< /Size $objCount /Root 1 0 R >>`nstartxref`n$xref`n%%EOF`n")
+    $t = $enc.GetBytes($sb.ToString()); $fs.Write($t, 0, $t.Length)
+  } catch {
+    $fs.Close()
+    if (Test-Path $tmpPath) { Remove-Item -Force -ErrorAction SilentlyContinue $tmpPath }
+    throw
   }
-  $ms = New-Object IO.MemoryStream
-  $hdr = $enc.GetBytes("%PDF-1.4`n%" + [char]0xE2 + [char]0xE3 + [char]0xCF + [char]0xD3 + "`n")
-  $ms.Write($hdr, 0, $hdr.Length)
-  $offs = @(0)
-  for ($i = 1; $i -lt $objs.Count; $i++) {
-    $offs += $ms.Position
-    $b = Join-Bytes $enc.GetBytes("$i 0 obj`n") $objs[$i] $enc.GetBytes("`nendobj`n")
-    $ms.Write($b, 0, $b.Length)
-  }
-  $xref = $ms.Position
-  $sb = New-Object Text.StringBuilder
-  [void]$sb.Append("xref`n0 $($objs.Count)`n0000000000 65535 f `n")
-  for ($i = 1; $i -lt $objs.Count; $i++) { [void]$sb.Append(("{0:D10} 00000 n `n" -f $offs[$i])) }
-  [void]$sb.Append("trailer`n<< /Size $($objs.Count) /Root 1 0 R >>`nstartxref`n$xref`n%%EOF`n")
-  $t = $enc.GetBytes($sb.ToString()); $ms.Write($t, 0, $t.Length)
-  [IO.File]::WriteAllBytes($PdfPath, $ms.ToArray())
+  $fs.Close()
+  if (Test-Path $PdfPath) { Remove-Item -Force $PdfPath }
+  [IO.File]::Move($tmpPath, $PdfPath)
 }
 
 # Worker entry: scans and prints "RESULT:<path>" (runs in its own process)
 function Invoke-ScanWorker {
   $base = $Out
-  $pages = Invoke-WiaScan $PrinterIp $Model $base $Dpi ([bool]$Color) $Source
+  $pages = $null
+  if ($Protocol -eq 'wia') {
+    $pages = Invoke-WiaScan $PrinterIp $Model $base $Dpi ([bool]$Color) $Source
+  } elseif ($Protocol -eq 'tcp') {
+    $pages = Invoke-BrotherTcpScan $PrinterIp $base $Dpi ([bool]$Color)
+  } else {
+    try {
+      $pages = Invoke-BrotherTcpScan $PrinterIp $base $Dpi ([bool]$Color)
+    } catch {
+      Write-Log "tcp54921 failed ($($_.Exception.Message)), falling back to WIA"
+      $pages = Invoke-WiaScan $PrinterIp $Model $base $Dpi ([bool]$Color) $Source
+    }
+  }
   if ($Format -eq 'pdf') {
     $result = "$base.pdf"
     ConvertTo-Pdf $pages.ToArray() $result $Dpi
-    foreach ($p in $pages) { Remove-Item $p }
+    foreach ($p in $pages) { Remove-Item -Force -ErrorAction SilentlyContinue $p }
   } elseif ($pages.Count -eq 1) {
     $result = "$base.jpg"
     Move-Item -Force $pages[0] $result
@@ -667,10 +865,14 @@ function Step-Listener {
     $w = $script:Worker; $script:Worker = $null
     $out = $w.Proc.StandardOutput.ReadToEnd() + $w.Proc.StandardError.ReadToEnd()
     $res = ([regex]::Match($out, 'RESULT:(.+)')).Groups[1].Value.Trim()
+    $pgMatch = [regex]::Match($out, 'PAGES:(\d+)')
+    $pgCount = if ($pgMatch.Success) { [int]$pgMatch.Groups[1].Value } else { 1 }
     if ($w.Proc.ExitCode -eq 0 -and $res -and (Test-Path $res)) {
-      Write-Log "saved $res"
+      Write-Log "saved $res ($pgCount page(s))"
       $script:LastResult = $res
-      Show-Note (T 'Saved') ([IO.Path]::GetFileName($res))
+      $label = [IO.Path]::GetFileName($res)
+      if ($pgCount -gt 1) { $label = "$label ($pgCount pages)" }
+      Show-Note (T 'Saved') $label
       Open-Result $res $w.Func.open
     } else {
       $msg = ($out -split "`n" | Where-Object { $_ -match '\S' } | Select-Object -First 3) -join ' '
@@ -685,13 +887,14 @@ function Start-ScanWorker($Func, [string]$Ip, [string]$Mdl) {
   $base = Join-Path $script:Cfg.outDir ('Scan_{0:yyyyMMdd_HHmmss}' -f (Get-Date))
   $color = if ($Func.color) { 1 } else { 0 }
   $src = if ($Func.PSObject.Properties['source']) { $Func.source } else { 'auto' }
+  $proto = if ($Func.PSObject.Properties['protocol']) { $Func.protocol } elseif ($script:Cfg.PSObject.Properties['protocol']) { $script:Cfg.protocol } else { 'auto' }
   $psi = New-Object Diagnostics.ProcessStartInfo
   $psi.FileName = "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe"
-  $psi.Arguments = ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -ScanWorker -ConfigPath "{1}" -PrinterIp "{2}" -Model "{3}" -Out "{4}" -Dpi {5} -Color {6} -Format {7} -Source {8}' -f `
-      $PSCommandPath, $ConfigPath, $Ip, $Mdl, $base, $Func.dpi, $color, $Func.format, $src)
+  $psi.Arguments = ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -ScanWorker -ConfigPath "{1}" -PrinterIp "{2}" -Model "{3}" -Out "{4}" -Dpi {5} -Color {6} -Format {7} -Source {8} -Protocol {9}' -f `
+      $PSCommandPath, $ConfigPath, $Ip, $Mdl, $base, $Func.dpi, $color, $Func.format, $src, $proto)
   $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
   $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
-  Write-Log "scan $($Func.func): $($Func.format) $($Func.dpi)dpi $(if ($color) { 'colour' } else { 'grey' })"
+  Write-Log "scan $($Func.func): $($Func.format) $($Func.dpi)dpi $(if ($color) { 'colour' } else { 'grey' }) proto=$proto"
   $script:Worker = @{ Proc = [Diagnostics.Process]::Start($psi); Func = $Func }
   Show-Note 'Brother Scan Key' "$(T 'Scanning') ($($Func.func))"
 }

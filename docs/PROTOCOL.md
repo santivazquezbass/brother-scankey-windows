@@ -45,4 +45,20 @@ Example observed from a DCP-J132W (Scan > File):
 `REGID`+`SEQ` are used to ignore a repeated datagram (in case the printer resends it).
 
 The driver acknowledges by sending the same datagram back to the sender (VA 0x4070B8).
-After that the PC starts a normal scan; here it goes through WIA (in-box WSD scan driver).
+
+## Native scan & multi-page "Next Page? Yes/No" (TCP 54921)
+
+After acknowledging the UDP 54925 button event, the printer waits on **TCP port 54921** for the PC to pull the scan:
+
+1. Printer greets with `+OK 200\r\n`.
+2. PC sends inquiry (`ESC I`): `1B 49 0A R=<dpi>,<dpi>\nM=<CGRAY|GRAY64>\n 80`.
+   Printer replies with `00 <uint16 LE len> <dpiX>,<dpiY>,<src>,<wMm>,<wPx>,<hMm>,<hPx>,\0`.
+3. PC starts scan (`ESC X`):
+   `1B 58 0A R=<dpiX>,<dpiY>\nM=<mode>\nC=JPEG\nJ=MID\nB=50\nN=50\nA=0,0,<wPx>,<hPx>\nD=SIN\nL=128\n 80`.
+4. Printer streams framed blocks on TCP 54921:
+   - `0x64` `<uint16 LE subLen>` `<subLen bytes>` `<uint16 LE payloadLen>` `<JPEG chunk bytes>` — page image data.
+   - `0x82` `<uint16 LE subLen>` `<subLen bytes>` — **Page End**. Keeping the TCP connection open causes the printer LCD to display **"Next Page? Yes / No"**.
+     - Pressing **Yes** immediately streams the next page (`0x64` chunks ending in `0x82`, with incremented page counter in the subheader).
+     - Pressing **No** sends a single `0x80` byte (**Job End**), after which the PC closes TCP 54921 and compiles all pages into one PDF.
+
+If TCP 54921 is unavailable on a device, `BrotherScanKey.ps1` falls back automatically to Windows WIA (in-box WSD/eSCL scan driver).

@@ -6,7 +6,7 @@ send scans to your PC **without Brother's drivers** — useful on **Windows on A
 and on any PC where you only want the in-box Windows drivers.
 
 - Your PC shows up in the printer's panel list, like with ControlCenter.
-- Scans are saved as PDF or JPEG (multi-page PDF with the document feeder).
+- Scans are saved as PDF or JPEG (multi-page PDF with the document feeder or the printer's "Next Page?" flatbed prompt).
 - No dependencies: plain PowerShell 5.1 + WIA, both included in Windows 10/11 (ARM64 and x64).
 - Small tray icon with notifications; starts automatically at logon.
 
@@ -56,7 +56,9 @@ To remove it: **`Uninstall.cmd`** (add `-Purge` to also delete settings and logs
 | File (4) | PDF, colour, 300 dpi, opens the folder |
 
 Per function: `format` (`pdf`/`jpg`), `color` (`true`/`false`), `dpi`, `open`
-(`file`/`folder`/`none`), optional `source` (`auto`/`flatbed`). Restart the app
+(`file`/`folder`/`none`), optional `source` (`auto`/`flatbed`) and `protocol`
+(`auto`/`tcp`/`wia`). Top-level `protocol` defaults to `auto` (native Brother TCP 54921
+first, with automatic fallback to WIA). Restart the app
 (tray icon → Exit, then run `Install.cmd` again or log off/on) after editing.
 
 Log: `%APPDATA%\BrotherScanKey\BrotherScanKey.log`.
@@ -65,10 +67,12 @@ Log: `%APPDATA%\BrotherScanKey\BrotherScanKey.log`.
 
 Brother's own driver (`BrNetSti.dll`) registers the PC on the printer with an SNMP
 `Set` and then waits for a UDP datagram when the button is pressed. This project
-reimplements that protocol (documented in [docs/PROTOCOL.md](docs/PROTOCOL.md)) and does the
-actual scan through Windows' WIA with the in-box scanner driver.
+reimplements that protocol (documented in [docs/PROTOCOL.md](docs/PROTOCOL.md)) and pulls
+the scan over Brother's native TCP 54921 scan port (which keeps the printer's
+**"Next Page? Yes / No"** prompt active for multi-page flatbed PDFs), falling back
+automatically to Windows' WIA in-box scanner driver if TCP 54921 is unavailable.
 
-Tested with a **DCP-J132W** on Windows 11 ARM64. The protocol is shared across Brother's
+Tested with **DCP-J132W** and **DCP-L2560DW** on Windows 11 ARM64. The protocol is shared across Brother's
 network models, so others should work too — reports for other models are welcome.
 
 ## Troubleshooting
