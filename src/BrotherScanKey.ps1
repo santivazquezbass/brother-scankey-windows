@@ -499,11 +499,12 @@ function ConvertTo-Pdf([string[]]$Jpegs, [string]$PdfPath, [int]$Dpi) {
       $p += 2 + $len
     }
     $n = 3 + $i * 3
-    $W = ($w * 72.0 / $Dpi).ToString('0.##', $inv); $H = ($h * 72.0 / $Dpi).ToString('0.##', $inv)
+    # page size in points; PowerShell names are case-insensitive, so not $W/$H (would clobber $w/$h)
+    $ptW = ($w * 72.0 / $Dpi).ToString('0.##', $inv); $ptH = ($h * 72.0 / $Dpi).ToString('0.##', $inv)
     $cs = if ($comps -eq 1) { '/DeviceGray' } else { '/DeviceRGB' }
-    $objs.Add($enc.GetBytes("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 $W $H] /Resources << /XObject << /Im0 $($n + 1) 0 R >> >> /Contents $($n + 2) 0 R >>"))
+    $objs.Add($enc.GetBytes("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 $ptW $ptH] /Resources << /XObject << /Im0 $($n + 1) 0 R >> >> /Contents $($n + 2) 0 R >>"))
     $objs.Add((Join-Bytes $enc.GetBytes("<< /Type /XObject /Subtype /Image /Width $w /Height $h /ColorSpace $cs /BitsPerComponent 8 /Filter /DCTDecode /Length $($d.Length) >>`nstream`n") $d $enc.GetBytes("`nendstream")))
-    $c = "q $W 0 0 $H 0 0 cm /Im0 Do Q"
+    $c = "q $ptW 0 0 $ptH 0 0 cm /Im0 Do Q"
     $objs.Add($enc.GetBytes("<< /Length $($c.Length) >>`nstream`n$c`nendstream"))
   }
   $ms = New-Object IO.MemoryStream
